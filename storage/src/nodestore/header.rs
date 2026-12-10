@@ -379,13 +379,9 @@ impl NodeStoreHeader {
         storage: &S,
         expected_node_hash_algorithm: NodeHashAlgorithm,
     ) -> Result<Self, crate::FileIoError> {
-        let mut this = bytemuck::zeroed::<Self>();
-        storage
-            .stream_from(0)?
-            .read_exact(bytemuck::bytes_of_mut(&mut this))
-            .map_err(|e| {
-                storage.file_io_error(e, 0, Some("NodeStoreHeader::read_from_storage".to_owned()))
-            })?;
+        let this = Self::read_from(&mut storage.stream_from(0)?).map_err(|e| {
+            storage.file_io_error(e, 0, Some("NodeStoreHeader::read_from_storage".to_owned()))
+        })?;
         this.validate(expected_node_hash_algorithm, storage.size()?)
             .map_err(|e| {
                 storage.file_io_error(e, 0, Some("NodeStoreHeader::validate".to_owned()))
@@ -413,11 +409,9 @@ impl NodeStoreHeader {
         let mut file = File::open(path).map_err(|e| {
             crate::FileIoError::new(e, Some(path.to_path_buf()), 0, Some(context.to_owned()))
         })?;
-        let mut header = bytemuck::zeroed::<Self>();
-        file.read_exact(bytemuck::bytes_of_mut(&mut header))
-            .map_err(|e| {
-                crate::FileIoError::new(e, Some(path.to_path_buf()), 0, Some(context.to_owned()))
-            })?;
+        let header = Self::read_from(&mut file).map_err(|e| {
+            crate::FileIoError::new(e, Some(path.to_path_buf()), 0, Some(context.to_owned()))
+        })?;
         header.node_hash_algorithm().map_err(|e| {
             crate::FileIoError::new(
                 e,
@@ -426,6 +420,27 @@ impl NodeStoreHeader {
                 Some("node_hash_algorithm".to_owned()),
             )
         })
+    }
+
+    /// Length of a header before `firewood-v2`, which ends where `flags` starts.
+    const PRE_V2_LEN: usize = std::mem::offset_of!(NodeStoreHeader, flags);
+
+    /// Reads a header from the start of `reader`.
+    ///
+    /// A database written before `firewood-v2` may end where `flags` starts,
+    /// so `flags` is read only for v2. Its value is ignored for older versions.
+    fn read_from(reader: &mut impl Read) -> std::io::Result<Self> {
+        let mut this = bytemuck::zeroed::<Self>();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "PRE_V2_LEN is a field offset, so it is within the header"
+        )]
+        let (pre_v2, _) = bytemuck::bytes_of_mut(&mut this).split_at_mut(Self::PRE_V2_LEN);
+        reader.read_exact(pre_v2)?;
+        if this.version.is_v2() {
+            reader.read_exact(bytemuck::bytes_of_mut(&mut this.flags))?;
+        }
+        Ok(this)
     }
 
     /// Creates a new header with default values and no root address.
@@ -837,6 +852,36 @@ mod tests {
             NodeStoreHeader::read_from_storage(&storage, NodeHashAlgorithm::MerkleDB).unwrap();
 
         assert_eq!(header.must_recompute_storage_hash(), recompute);
+    }
+
+    /// A database written before `firewood-v2` without `truncate` ends where
+    /// `flags` starts when it holds only a header.
+    #[test]
+    fn read_from_storage_accepts_an_unpadded_pre_v2_header() {
+        let mut header = NodeStoreHeader::new(NodeHashAlgorithm::Ethereum);
+        header.version = Version {
+            bytes: *b"firewood-v1-hfix",
+        };
+        let unpadded = &bytemuck::bytes_of(&header)[..NodeStoreHeader::PRE_V2_LEN];
+        let storage = MemStore::new(unpadded.to_vec());
+
+        let read =
+            NodeStoreHeader::read_from_storage(&storage, NodeHashAlgorithm::Ethereum).unwrap();
+        assert_eq!(read.version, header.version);
+        let error =
+            NodeStoreHeader::read_from_storage(&storage, NodeHashAlgorithm::MerkleDB).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
+    }
+
+    #[test]
+    fn read_from_storage_requires_v2_flags() {
+        let header = NodeStoreHeader::new(NodeHashAlgorithm::MerkleDB);
+        let unpadded = &bytemuck::bytes_of(&header)[..NodeStoreHeader::PRE_V2_LEN];
+        let storage = MemStore::new(unpadded.to_vec());
+
+        let error =
+            NodeStoreHeader::read_from_storage(&storage, NodeHashAlgorithm::MerkleDB).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::UnexpectedEof);
     }
 
     #[test_case(*b"firewood-v1-hfix", false; "hfix")]
