@@ -221,9 +221,12 @@ impl<S: ReadableStorage, H: HashMode> NodeStore<Committed, S, H> {
 
 #[cfg(test)]
 mod tests {
+    use firewood_macros::hash_mode;
     use test_case::test_case;
 
     use super::*;
+    use crate::EthHash;
+    use crate::MerkleDbHash;
 
     #[test_case(0, 0; "no links")]
     #[test_case(4096, u64::MAX - 15; "largest address")]
@@ -309,6 +312,145 @@ mod tests {
         assert!(RootFooter::read_from(&mut [0u8, 0, 0].as_slice()).is_err());
     }
 
+    /// Persisted roots holding the values `0..count` in order, each linked to
+    /// the one before it, with the newest as the head.
+    struct Chain<H> {
+        memstore: std::sync::Arc<crate::MemStore>,
+        header: NodeStoreHeader,
+        head: NodeStore<Committed, crate::MemStore, H>,
+        roots: Vec<(LinearAddress, crate::TrieHash)>,
+    }
+
+    impl<H: HashMode> Chain<H> {
+        /// Persists the roots and writes their footers. The head's footer
+        /// records `roots[expired]` as its expired root.
+        fn new(count: u8, expired: Option<usize>) -> Self {
+            use std::sync::Arc;
+
+            use crate::DeletedNodeTracking;
+            use crate::HashedNodeReader as _;
+            use crate::ImmutableProposalNodeStore;
+            use crate::LeafNode;
+            use crate::MemStore;
+            use crate::Node;
+
+            let memstore = Arc::new(MemStore::new(Vec::new()));
+            let mut header = NodeStoreHeader::new(H::ALGORITHM);
+            let mut head =
+                NodeStore::new_empty_committed(Arc::clone(&memstore), DeletedNodeTracking::Enabled);
+            let mut roots = Vec::new();
+            for value in 0..count {
+                let mut proposal = NodeStore::new(&Arc::new(head)).unwrap();
+                proposal.root_mut().replace(Node::Leaf(LeafNode {
+                    partial_path: Path::from([1]),
+                    value: Box::new([value]),
+                }));
+                head = ImmutableProposalNodeStore::try_from(proposal)
+                    .unwrap()
+                    .as_committed();
+                head.persist(&mut header).unwrap();
+                roots.push((head.root_address().unwrap(), head.root_hash().unwrap()));
+            }
+
+            let mut chain = Self {
+                memstore,
+                header,
+                head,
+                roots,
+            };
+            let mut prior = None;
+            for &(root, _) in &chain.roots {
+                let is_head = Some(root) == chain.header.root_address();
+                let expired = expired
+                    .filter(|_| is_head)
+                    .map(|index| chain.roots.get(index).unwrap().0);
+                chain.write_footer(root, RootFooter { prior, expired });
+                prior = Some(root);
+            }
+            chain.header.set_head_has_footer(true);
+            chain
+        }
+
+        fn write_footer(&self, root: LinearAddress, footer: RootFooter) {
+            use crate::WritableStorage;
+
+            let (_, area_size) = self.head.area_index_and_size(root).unwrap();
+            let (_, node_len) = self.head.read_node_with_num_bytes_from_disk(root).unwrap();
+            let mut bytes = Vec::new();
+            footer.write_to(&mut bytes);
+            let footer_addr = root.get().saturating_add(node_len);
+            assert!(
+                footer_addr.saturating_add(bytes.len() as u64)
+                    <= root.get().saturating_add(area_size),
+                "the footer does not fit in the root's area"
+            );
+            self.memstore.write(footer_addr, &bytes).unwrap();
+        }
+
+        /// The recovered revisions' roots, oldest first, and the expired root.
+        fn recover(
+            &self,
+            max_revisions: usize,
+        ) -> (Vec<(LinearAddress, crate::TrieHash)>, Option<LinearAddress>) {
+            use crate::HashedNodeReader as _;
+
+            let (revisions, expired) = self
+                .head
+                .recover_prior_revisions(&self.header, max_revisions);
+            let roots = revisions
+                .iter()
+                .map(|revision| {
+                    (
+                        revision.root_address().unwrap(),
+                        revision.root_hash().unwrap(),
+                    )
+                })
+                .collect();
+            (roots, expired)
+        }
+    }
+
+    #[hash_mode]
+    #[test]
+    fn recovers_linked_roots_oldest_first<H: HashMode>() {
+        let chain = Chain::<H>::new(4, None);
+
+        let (recovered, expired) = chain.recover(usize::MAX);
+        assert_eq!(recovered, chain.roots[..3]);
+        assert_eq!(expired, None);
+    }
+
+    #[hash_mode]
+    #[test]
+    fn recovers_at_most_the_revision_limit<H: HashMode>() {
+        let chain = Chain::<H>::new(4, None);
+
+        // The head counts toward the limit, so two older roots are recovered.
+        let (recovered, _) = chain.recover(3);
+        assert_eq!(recovered, chain.roots[1..3]);
+    }
+
+    #[hash_mode]
+    #[test]
+    fn stops_before_the_expired_root<H: HashMode>() {
+        use crate::WritableStorage;
+
+        let chain = Chain::<H>::new(4, Some(0));
+        let expired_root = chain.roots[0].0;
+        // An invalid size index makes the expired root unreadable, so the walk
+        // fails if it reads it.
+        chain
+            .memstore
+            .write(expired_root.get(), &[u8::MAX])
+            .unwrap();
+
+        let walk = chain.head.root_chain(&chain.header, usize::MAX);
+        assert!(walk.is_ok(), "{:?}", walk.err());
+        let (recovered, expired) = chain.recover(usize::MAX);
+        assert_eq!(recovered, chain.roots[1..3]);
+        assert_eq!(expired, Some(expired_root));
+    }
+
     /// The footer `[TAG_CHAIN, 0]` fills the root's area, so its `expired`
     /// field would come from the next area's size-index byte.
     #[test]
@@ -319,7 +461,6 @@ mod tests {
         use crate::DeletedNodeTracking;
         use crate::LeafNode;
         use crate::MemStore;
-        use crate::MerkleDbHash;
         use crate::Node;
         use crate::TrieHash;
 
