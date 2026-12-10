@@ -104,18 +104,23 @@ pub(crate) struct RootChain {
 }
 
 impl<T, S: ReadableStorage, H: HashMode> NodeStore<T, S, H> {
-    /// Reads the root node at `addr` and the footer that follows it.
+    /// Reads the root node at `addr` and the footer that follows it inside the
+    /// root's area.
     fn read_root_with_footer(
         &self,
         addr: LinearAddress,
     ) -> Result<(SharedNode, RootFooter), FileIoError> {
+        let (_, area_size) = self.area_index_and_size(addr)?;
         let (node, len) = self.read_node_with_num_bytes_from_disk(addr)?;
         let footer_addr = addr.get().saturating_add(len);
-        let footer =
-            RootFooter::read_from(&mut self.storage.stream_from(footer_addr)?).map_err(|e| {
-                self.storage
-                    .file_io_error(e, footer_addr, Some("read_root_footer".to_owned()))
-            })?;
+        let mut footer_bytes = self
+            .storage
+            .stream_from(footer_addr)?
+            .take(area_size.saturating_sub(len));
+        let footer = RootFooter::read_from(&mut footer_bytes).map_err(|e| {
+            self.storage
+                .file_io_error(e, footer_addr, Some("read_root_footer".to_owned()))
+        })?;
         Ok((node, footer))
     }
 
@@ -302,5 +307,61 @@ mod tests {
     #[test]
     fn rejects_unknown_tag() {
         assert!(RootFooter::read_from(&mut [0u8, 0, 0].as_slice()).is_err());
+    }
+
+    /// The footer `[TAG_CHAIN, 0]` fills the root's area, so its `expired`
+    /// field would come from the next area's size-index byte.
+    #[test]
+    fn rejects_a_footer_cut_off_by_its_area() {
+        use std::sync::Arc;
+
+        use crate::AreaIndex;
+        use crate::DeletedNodeTracking;
+        use crate::LeafNode;
+        use crate::MemStore;
+        use crate::MerkleDbHash;
+        use crate::Node;
+        use crate::TrieHash;
+
+        // Find a leaf that leaves exactly two bytes of its area free.
+        let (node_bytes, area) = (1..64)
+            .find_map(|len| {
+                let mut bytes = Vec::new();
+                Node::Leaf(LeafNode {
+                    partial_path: Path::from([1]),
+                    value: vec![1; len].into_boxed_slice(),
+                })
+                .as_bytes::<MerkleDbHash, _>(&mut bytes)
+                .unwrap();
+                let area_size = (bytes.len() as u64).saturating_add(2);
+                let area = AreaIndex::from_size(area_size).unwrap();
+                (area.size() == area_size).then(|| {
+                    *bytes.first_mut().unwrap() = area.get();
+                    (bytes, area)
+                })
+            })
+            .unwrap();
+
+        let mut bytes = vec![0; NodeStoreHeader::SIZE as usize];
+        bytes.extend_from_slice(&node_bytes);
+        bytes.extend_from_slice(&[TAG_CHAIN, 0]);
+        // The next area's size index, which a reader past the area takes as
+        // `expired = None`.
+        bytes.push(0);
+        let root = LinearAddress::new(NodeStoreHeader::SIZE).unwrap();
+        let mut header = NodeStoreHeader::new(MerkleDbHash::ALGORITHM);
+        header.set_root_location(Some((root, TrieHash::empty())));
+        header.set_head_has_footer(true);
+        header.set_size(NodeStoreHeader::SIZE.saturating_add(area.size()));
+        let store: NodeStore<Committed, _, MerkleDbHash> = NodeStore::new_empty_committed(
+            Arc::new(MemStore::new(bytes)),
+            DeletedNodeTracking::Enabled,
+        );
+
+        let (error, _) = store.root_chain(&header, usize::MAX).unwrap_err();
+        assert!(
+            matches!(error, RootChainError::Read { address, .. } if address == root),
+            "{error}"
+        );
     }
 }
