@@ -47,6 +47,7 @@ pub(crate) mod hash_algo;
 pub(crate) mod header;
 pub(crate) mod persist;
 pub(crate) mod primitives;
+pub(crate) mod root_chain;
 
 // Re-export types from alloc module
 pub use alloc::NodeAllocator;
@@ -86,6 +87,7 @@ pub use hash_algo::NodeHashAlgorithmTryFromIntError;
 pub use header::{CargoVersion, GitDescribe, NodeStoreHeader};
 pub use primitives::AreaIndex;
 pub use primitives::LinearAddress;
+pub use root_chain::RootChainError;
 use smallvec::SmallVec;
 
 use super::linear::WritableStorage;
