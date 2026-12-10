@@ -237,6 +237,19 @@ impl<S: ReadableStorage, H: HashMode> NodeStore<Committed, S, H> {
     pub fn deleted_len(&self) -> usize {
         self.kind.deleted.len()
     }
+
+    /// The commit sequence number, written to this revision's root footer.
+    #[must_use]
+    pub const fn seq(&self) -> u64 {
+        self.kind.seq
+    }
+
+    /// The sequence number of the newest expired revision at commit time,
+    /// written to this revision's root footer.
+    #[must_use]
+    pub const fn expired(&self) -> Option<u64> {
+        self.kind.expired
+    }
 }
 
 impl<S: ReadableStorage, H> NodeStore<Committed, S, H> {
@@ -718,6 +731,8 @@ pub struct Committed {
     deleted: Box<[MaybePersistedNode]>,
     root: Option<Child>,
     id: CommittedId,
+    seq: u64,
+    expired: Option<u64>,
 }
 
 impl Default for Committed {
@@ -727,6 +742,8 @@ impl Default for Committed {
             deleted: Box::default(),
             root: None,
             id: CommittedId::next(),
+            seq: 0,
+            expired: None,
         }
     }
 }

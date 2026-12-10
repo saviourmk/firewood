@@ -253,7 +253,7 @@ impl<H: HashMode> RevisionManager<H> {
             header.flush_to(storage.as_ref())?;
             info!("upgraded database header to firewood-v2");
         }
-        let in_memory_revisions = Self::recover_revisions(nodestore, &header, &config);
+        let in_memory_revisions = Self::recover_revisions(nodestore, &mut header, &config);
         let root_store = config
             .root_store
             .then(|| {
@@ -318,15 +318,14 @@ impl<H: HashMode> RevisionManager<H> {
     /// Returns `head` and the revisions linked from it, oldest first. In
     /// archive mode the `RootStore` serves older revisions.
     fn recover_revisions(
-        head: NodeStore<Committed, FileBacked, H>,
-        header: &NodeStoreHeader,
+        mut head: NodeStore<Committed, FileBacked, H>,
+        header: &mut NodeStoreHeader,
         config: &ConfigManager,
     ) -> VecDeque<CommittedRevision<H>> {
         let older = if config.root_store {
             Vec::new()
         } else {
             head.recover_prior_revisions(header, config.manager.max_revisions)
-                .0
         };
         debug!("recovered {} revisions", older.len().saturating_add(1));
         older.into_iter().chain([head]).map(Arc::new).collect()

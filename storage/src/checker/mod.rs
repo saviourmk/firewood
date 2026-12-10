@@ -235,7 +235,7 @@ where
                 errors.push(CheckerError::RootChain(error));
                 chain
             });
-        for (root_address, root_hash) in chain.older {
+        for (root_address, root_hash, _) in chain.older {
             let (_, chain_errors) = self.visit_trie(
                 root_address,
                 root_hash,

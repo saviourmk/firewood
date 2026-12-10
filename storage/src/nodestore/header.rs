@@ -344,6 +344,9 @@ pub struct NodeStoreHeader {
     git_describe: GitDescribe,
     /// Meaningful only for `firewood-v2`.
     flags: HeaderFlags,
+    /// The commit sequence number in the head's root footer. Meaningful only
+    /// when `flags` says the head has a footer.
+    head_seq: u64,
 }
 
 bitfield! {
@@ -428,17 +431,19 @@ impl NodeStoreHeader {
     /// Reads a header from the start of `reader`.
     ///
     /// A database written before `firewood-v2` may end where `flags` starts,
-    /// so `flags` is read only for v2. Its value is ignored for older versions.
+    /// so the fields from `flags` on are read only for v2. They are ignored for
+    /// older versions.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "PRE_V2_LEN is a field offset, so it is within the header"
+    )]
     fn read_from(reader: &mut impl Read) -> std::io::Result<Self> {
         let mut this = bytemuck::zeroed::<Self>();
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "PRE_V2_LEN is a field offset, so it is within the header"
-        )]
         let (pre_v2, _) = bytemuck::bytes_of_mut(&mut this).split_at_mut(Self::PRE_V2_LEN);
         reader.read_exact(pre_v2)?;
         if this.version.is_v2() {
-            reader.read_exact(bytemuck::bytes_of_mut(&mut this.flags))?;
+            let (_, v2) = bytemuck::bytes_of_mut(&mut this).split_at_mut(Self::PRE_V2_LEN);
+            reader.read_exact(v2)?;
         }
         Ok(this)
     }
@@ -459,6 +464,7 @@ impl NodeStoreHeader {
             cargo_version: CargoVersion::INSTANCE,
             git_describe: GitDescribe::INSTANCE,
             flags: HeaderFlags(0),
+            head_seq: 0,
         }
     }
 
@@ -480,20 +486,24 @@ impl NodeStoreHeader {
         self.flags = HeaderFlags(0);
         self.flags
             .set_legacy_storage_hash(self.version.must_recompute_storage_hash());
+        self.head_seq = 0;
         self.root_hash = root_hash.unwrap_or_else(TrieHash::empty).into();
         self.version = Version::new();
         true
     }
 
-    /// Returns `true` if the root at `root_address` has a root footer.
+    /// Returns the sequence number in the root footer of the root at
+    /// `root_address`, or `None` if that root has no footer.
     #[must_use]
-    pub(crate) fn head_has_footer(&self) -> bool {
-        self.version.is_v2() && self.flags.head_has_footer()
+    pub(crate) fn head_footer_seq(&self) -> Option<u64> {
+        (self.version.is_v2() && self.flags.head_has_footer()).then_some(self.head_seq)
     }
 
-    /// Records whether the root at `root_address` has a root footer.
-    pub(crate) fn set_head_has_footer(&mut self, has_footer: bool) {
-        self.flags.set_head_has_footer(has_footer);
+    /// Records the sequence number in the root footer of the root at
+    /// `root_address`, or `None` if that root has no footer.
+    pub(crate) fn set_head_footer_seq(&mut self, seq: Option<u64>) {
+        self.flags.set_head_has_footer(seq.is_some());
+        self.head_seq = seq.unwrap_or(0);
     }
 
     /// Validates the header fields to ensure correctness and compatibility with
@@ -612,7 +622,7 @@ impl NodeStoreHeader {
         let (root_address, root_hash) = root_location.unzip();
         self.root_address = root_address;
         self.root_hash = root_hash.unwrap_or_else(TrieHash::empty).into();
-        self.set_head_has_footer(false);
+        self.set_head_footer_seq(None);
     }
 
     /// Returns `true` if the database version requires recomputing account
@@ -884,6 +894,17 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::UnexpectedEof);
     }
 
+    #[test]
+    fn read_from_storage_reads_the_head_footer_seq() {
+        let mut header = NodeStoreHeader::new(NodeHashAlgorithm::MerkleDB);
+        header.set_head_footer_seq(Some(42));
+        let storage = MemStore::new(bytemuck::bytes_of(&header).to_vec());
+
+        let read =
+            NodeStoreHeader::read_from_storage(&storage, NodeHashAlgorithm::MerkleDB).unwrap();
+        assert_eq!(read.head_footer_seq(), Some(42));
+    }
+
     #[test_case(*b"firewood-v1-hfix", false; "hfix")]
     #[test_case(*b"firewood-v1\0\0\0\0\0", true; "v1")]
     #[test_case(*b"firewood 0.0.18\0", true; "legacy")]
@@ -898,7 +919,7 @@ mod tests {
         assert!(header.upgrade_to_v2(Some(hash.clone())));
         assert_eq!(header.version, Version::new());
         assert_eq!(header.must_recompute_storage_hash(), recompute);
-        assert!(!header.head_has_footer());
+        assert_eq!(header.head_footer_seq(), None);
         assert_eq!(header.root_hash(), Some(hash));
         assert!(!header.upgrade_to_v2(None));
     }
