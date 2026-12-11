@@ -426,7 +426,15 @@ impl<H: HashMode> RevisionManager<H> {
                 // revisions write lock. Nested locking order must remain
                 // consistent (always acquire revisions before `by_hash`) to
                 // avoid deadlocks.
-                self.by_hash.write().remove(hash);
+                let mut by_hash = self.by_hash.write();
+                // A newer revision with the same root hash (A -> B -> A) owns
+                // the entry once it is committed; it must stay findable.
+                if by_hash
+                    .get(hash)
+                    .is_some_and(|rev| Arc::ptr_eq(rev, &oldest))
+                {
+                    by_hash.remove(hash);
+                }
             }
 
             // The warning in the docs for `Arc::try_unwrap` does not apply here
@@ -1213,6 +1221,61 @@ mod tests {
             );
             assert_eq!(gauge(), Some(queue_len()), "after unpinned commit");
         });
+    }
+
+    /// When the state returns to an earlier root hash (A -> B -> A), expiring
+    /// the first A must leave the second A, still in memory, findable by hash.
+    #[hash_mode]
+    #[test]
+    fn test_expiring_revision_keeps_newer_revision_with_same_hash<H: HashMode>() {
+        use firewood_storage::LeafNode;
+        use firewood_storage::NibblesIterator;
+        use firewood_storage::Node;
+        use firewood_storage::Path;
+
+        fn commit_leaf<H: HashMode>(manager: &RevisionManager<H>, i: u8) -> TrieHash {
+            let base = manager.current_revision();
+            let mut proposal = NodeStore::new(&base).unwrap();
+            *proposal.root_mut() = Some(Node::Leaf(LeafNode {
+                partial_path: Path::from_nibbles_iterator(NibblesIterator::new(&[i])),
+                value: Box::new([i]),
+            }));
+            let proposal: Arc<ImmutableProposalNodeStore<_, H>> =
+                Arc::new(proposal.try_into().unwrap());
+            manager.add_proposal(proposal.clone());
+            manager.commit(proposal).unwrap();
+            manager.wait_persisted();
+            manager.current_revision().root_hash().unwrap()
+        }
+
+        let db_dir = tempfile::tempdir().unwrap();
+        let config = ConfigManager::builder()
+            .root_dir(db_dir.as_ref().to_path_buf())
+            .create(true)
+            .manager(RevisionManagerConfig::builder().max_revisions(3).build())
+            .build();
+        let manager = RevisionManager::<H>::new(config).unwrap();
+
+        let first_a = commit_leaf(&manager, 1);
+        commit_leaf(&manager, 2);
+        let second_a = commit_leaf(&manager, 1);
+        assert_eq!(
+            first_a, second_a,
+            "precondition: A -> B -> A repeats the root hash"
+        );
+        let live = manager.current_revision();
+
+        // Expires the first A; the second A stays in the in-memory queue.
+        commit_leaf(&manager, 3);
+        assert_eq!(manager.in_memory_revision_count(), 3);
+
+        let found = manager
+            .by_hash
+            .read()
+            .get(&second_a)
+            .cloned()
+            .expect("the live revision must still be indexed by its hash");
+        assert!(Arc::ptr_eq(&found, &live));
     }
 
     /// Under `ethhash`, an empty committed revision is exposed via the
